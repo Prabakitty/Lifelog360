@@ -32,9 +32,19 @@ yarn-error.*
 
 # local env files
 .env*.local
+.env
+.env.*
+!.env.example
 
 # typescript
 *.tsbuildinfo
+
+# python artifacts
+__pycache__/
+*.pyc
+
+# local databases
+*.db
 
 app-example
 

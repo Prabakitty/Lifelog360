@@ -1,0 +1,23 @@
+[
+  {
+    "id": "9007d6a7-f2a5-40c2-b3ee-82bab5080c79",
+    "full_name": "Praba Test",
+    "email": "praba.local.test@example.com",
+    "password_hash": "8a4d77c9379486a533495081f3179875$fceb961a31d1f723db8042143d75689b3563db3071f043d9b2df78c9d5c50ca7",
+    "created_at": "2026-02-24T22:37:03.159138"
+  },
+  {
+    "id": "8af18887-96f9-4021-864a-05cb28bb20d9",
+    "full_name": "Praba",
+    "email": "prabakarpraba312@gmail.com",
+    "password_hash": "e89acbae2477dc174188190af03ec760$f8d4af783f14fb465166aa4f824923b68fa71e8dfc5c1345481e66f6fd7e4c3f",
+    "created_at": "2026-02-24T22:52:34.131097"
+  },
+  {
+    "id": "e0b1574d-999a-4d96-89c8-0705d3a1c285",
+    "full_name": "Praba",
+    "email": "prabakarpraba314@gmail.com",
+    "password_hash": "b53a7683e9a913e0fc241fcb908b9fca$79740db579f78f4031f05779b1af91d4e5229846a707aa780f5d8c2195497640",
+    "created_at": "2026-02-24T23:17:32.874127"
+  }
+]

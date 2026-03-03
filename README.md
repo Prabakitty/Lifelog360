@@ -23,6 +23,41 @@ In the output, you'll find options to open the app in a
 - [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
 - [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
 
+## Current project split (clear format)
+
+- `app`, `components`, `assets`, `hooks`, `constants` -> Frontend mobile app (Expo/React Native)
+- `backend-api` -> Python backend (FastAPI)
+- `sql` -> SQL schema and migration scripts
+- `data-pipeline/jobs` -> Data engineering jobs (transform/summary scripts)
+- `docs` -> Architecture and learning docs
+
+## Run each layer
+
+### Frontend (mobile)
+
+```bash
+npm install
+npx expo start
+```
+
+Create `.env` from `.env.example` and set backend URL:
+
+```bash
+EXPO_PUBLIC_API_BASE_URL=http://10.0.2.2:8000
+```
+
+- Android emulator: `http://10.0.2.2:8000`
+- Physical device: use your PC local IP, for example `http://192.168.1.10:8000`
+- App now auto-detects dev machine IP in development, but `.env` value takes priority when set.
+
+### Backend (python)
+
+```bash
+cd backend-api
+pip install -r requirements.txt
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```
+
 You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
 
 ## Get a fresh project
