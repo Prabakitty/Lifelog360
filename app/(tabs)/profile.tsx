@@ -1,13 +1,12 @@
 import { useThemePreference } from '@/hooks/theme-preference';
-import { useAuthUser } from '@/hooks/use-auth-user';
 import { useColorScheme } from '@/hooks/use-color-scheme';
-import { clearAuthSession } from '@/lib/backend-auth';
+import { useHybridAuth } from '@/src/hooks/useHybridAuth';
+import { hybridSignOut } from '@/src/services/hybridAuthService';
 import { BlurView } from 'expo-blur';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
 import { Bell, CircleHelp, LogOut, Moon, ShieldCheck, UserRound } from 'lucide-react-native';
-import React from 'react';
 import { Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 
 const styles = StyleSheet.create({
@@ -156,7 +155,9 @@ const styles = StyleSheet.create({
 export default function ProfileScreen() {
   const colorScheme = useColorScheme();
   const { themeMode, setThemeMode } = useThemePreference();
-  const { displayName, email } = useAuthUser();
+  const { user } = useHybridAuth();
+  const displayName = user?.full_name?.trim() || user?.email?.split('@')[0] || 'User';
+  const email = user?.email ?? '';
   const isDarkEnabled = themeMode === 'dark';
   const dynamicText = colorScheme === 'dark' ? '#F6F9FF' : '#0F172A';
 
@@ -171,8 +172,8 @@ export default function ProfileScreen() {
 
   const onLogout = async () => {
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    await clearAuthSession();
-    router.replace('/AuthScreen');
+    await hybridSignOut();
+    router.replace('/HybridAuthScreen');
   };
 
   return (

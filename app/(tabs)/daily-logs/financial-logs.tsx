@@ -5,15 +5,18 @@ import {
     FlatList,
     Modal,
     Pressable,
+    RefreshControl,
     StyleSheet,
     Text,
     TextInput,
     View,
 } from 'react-native';
 
-import { getApiBaseUrl } from '@/constants/api';
-import { useAuthUser } from '@/hooks/use-auth-user';
 import { useColorScheme } from '@/hooks/use-color-scheme';
+import type { LocalFinancialLog } from '@/src/database/types';
+import { useHybridAuth } from '@/src/hooks/useHybridAuth';
+import { useOfflineSync } from '@/src/hooks/useOfflineSync';
+import { createFinancialLog, getFinancialLogs } from '@/src/services/localTrackerService';
 
 type Transaction = {
   id: string;
@@ -24,18 +27,6 @@ type Transaction = {
   date: string;
   timestamp: number;
 };
-
-type FinancialApiRecord = {
-  id: string;
-  user_id: string;
-  transaction_type: 'income' | 'expense';
-  amount: number;
-  category: string;
-  note: string;
-  timestamp: number;
-};
-
-const API_BASE_URL = getApiBaseUrl();
 
 const EXPENSE_CATEGORIES = ['Food', 'Transport', 'Shopping', 'Bills', 'Entertainment', 'Other'];
 const INCOME_CATEGORIES = ['Salary', 'Business', 'Gift', 'Investment', 'Other'];
@@ -215,7 +206,9 @@ const styles = StyleSheet.create({
 
 export default function FinancialLogsScreen() {
   const colorScheme = useColorScheme();
-  const { userId } = useAuthUser();
+  const { user, isOffline } = useHybridAuth();
+  const userId = user?.id;
+  const { syncStatus, triggerSync, pullFromCloud } = useOfflineSync();
   const isDark = colorScheme === 'dark';
   const textColor = isDark ? '#F5F5F5' : '#1A1A1A';
   const bgColor = isDark ? '#0E0F12' : '#F6F7FB';
@@ -227,6 +220,7 @@ export default function FinancialLogsScreen() {
 
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
   const [transactionType, setTransactionType] = useState<'income' | 'expense'>('expense');
@@ -247,10 +241,10 @@ export default function FinancialLogsScreen() {
     return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   };
 
-  const mapApiRecordToTransaction = (record: FinancialApiRecord): Transaction => {
+  const mapLocalRecordToTransaction = (record: LocalFinancialLog): Transaction => {
     return {
       id: record.id,
-      type: record.transaction_type,
+      type: record.transaction_type as 'income' | 'expense',
       amount: record.amount,
       category: record.category,
       note: record.note,
@@ -263,17 +257,10 @@ export default function FinancialLogsScreen() {
     if (!userId) return;
     setIsLoading(true);
     try {
-      const response = await fetch(
-        `${API_BASE_URL}/financial-logs?user_id=${encodeURIComponent(userId)}`
-      );
-      if (!response.ok) {
-        throw new Error('Failed to load financial logs');
-      }
-
-      const payload: { data: FinancialApiRecord[] } = await response.json();
-      setTransactions(payload.data.map(mapApiRecordToTransaction));
+      const logs = await getFinancialLogs(userId);
+      setTransactions(logs.map(mapLocalRecordToTransaction));
     } catch {
-      Alert.alert('Connection error', 'Could not load financial logs from backend.');
+      Alert.alert('Connection error', 'Could not load financial logs.');
     } finally {
       setIsLoading(false);
     }
@@ -282,6 +269,16 @@ export default function FinancialLogsScreen() {
   useEffect(() => {
     void loadTransactions();
   }, [userId]);
+
+  const handleRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      await pullFromCloud();
+      await loadTransactions();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   const addTransaction = async () => {
     if (!userId || !amount || !category) {
@@ -297,28 +294,16 @@ export default function FinancialLogsScreen() {
 
     setIsSaving(true);
     try {
-      const response = await fetch(`${API_BASE_URL}/financial-logs`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          user_id: userId,
-          transaction_type: transactionType,
-          amount: parsedAmount,
-          category,
-          note: note.trim(),
-        }),
+      const newLog = await createFinancialLog({
+        user_id: userId,
+        transaction_type: transactionType,
+        amount: parsedAmount,
+        category,
+        note: note.trim(),
       });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Failed to save financial log (${response.status}): ${errorText}`);
-      }
-
-      const payload: { data: FinancialApiRecord } = await response.json();
-      const newTransaction = mapApiRecordToTransaction(payload.data);
+      const newTransaction = mapLocalRecordToTransaction(newLog);
       setTransactions((prev) => [newTransaction, ...prev]);
+      triggerSync();
 
       setModalVisible(false);
       setAmount('');
@@ -371,6 +356,12 @@ export default function FinancialLogsScreen() {
 
   return (
     <View style={[styles.container, { backgroundColor: bgColor }]}>
+      {isOffline && (
+        <View style={{ backgroundColor: '#F59E0B', paddingVertical: 6, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+          <Ionicons name="cloud-offline" size={16} color="#FFFFFF" />
+          <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>Offline Mode - Data saved locally</Text>
+        </View>
+      )}
       <View style={[styles.header, { borderBottomColor: borderColor }]}>
         <Text style={[styles.headerTitle, { color: textColor }]}>Financial Logs</Text>
       </View>
@@ -409,6 +400,15 @@ export default function FinancialLogsScreen() {
       ) : (
         <FlatList
           data={transactions}
+          refreshControl={
+            <RefreshControl
+              refreshing={isRefreshing}
+              onRefresh={() => {
+                void handleRefresh();
+              }}
+              tintColor={accentColor}
+            />
+          }
           renderItem={renderTransaction}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.listContainer}

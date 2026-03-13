@@ -12,7 +12,16 @@ export type BackendAuthUser = {
 
 export type BackendAuthSession = {
   user: BackendAuthUser;
+  accessToken: string;
+  tokenType: 'bearer';
+  expiresIn: number;
   loggedInAt: string;
+};
+
+type AuthPayload = BackendAuthUser & {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
 };
 
 const listeners = new Set<(session: BackendAuthSession | null) => void>();
@@ -94,6 +103,14 @@ export async function clearAuthSession(): Promise<void> {
   emitSession(null);
 }
 
+export async function getAuthorizationHeader(): Promise<string | null> {
+  const session = await getAuthSession();
+  if (!session?.accessToken) {
+    return null;
+  }
+  return `Bearer ${session.accessToken}`;
+}
+
 export function subscribeAuthSession(listener: (session: BackendAuthSession | null) => void): () => void {
   listeners.add(listener);
   return () => {
@@ -102,13 +119,21 @@ export function subscribeAuthSession(listener: (session: BackendAuthSession | nu
 }
 
 export async function loginWithBackend(email: string, password: string): Promise<BackendAuthSession> {
-  const user = await postAuth<BackendAuthUser>('/auth/login', {
+  const payload = await postAuth<AuthPayload>('/auth/login', {
     email,
     password,
   });
 
   const session: BackendAuthSession = {
-    user,
+    user: {
+      id: payload.id,
+      full_name: payload.full_name,
+      email: payload.email,
+      created_at: payload.created_at,
+    },
+    accessToken: payload.access_token,
+    tokenType: 'bearer',
+    expiresIn: payload.expires_in,
     loggedInAt: new Date().toISOString(),
   };
 
@@ -121,14 +146,22 @@ export async function signupWithBackend(
   email: string,
   password: string,
 ): Promise<BackendAuthSession> {
-  const user = await postAuth<BackendAuthUser>('/auth/signup', {
+  const payload = await postAuth<AuthPayload>('/auth/signup', {
     full_name: fullName,
     email,
     password,
   });
 
   const session: BackendAuthSession = {
-    user,
+    user: {
+      id: payload.id,
+      full_name: payload.full_name,
+      email: payload.email,
+      created_at: payload.created_at,
+    },
+    accessToken: payload.access_token,
+    tokenType: 'bearer',
+    expiresIn: payload.expires_in,
     loggedInAt: new Date().toISOString(),
   };
 

@@ -6,6 +6,7 @@ import {
     FlatList,
     Modal,
     Pressable,
+    RefreshControl,
     ScrollView,
     StyleSheet,
     Text,
@@ -13,9 +14,11 @@ import {
     View
 } from 'react-native';
 
-import { getApiBaseUrl } from '@/constants/api';
-import { useAuthUser } from '@/hooks/use-auth-user';
 import { useColorScheme } from '@/hooks/use-color-scheme';
+import type { SleepLog } from '@/src/database/types';
+import { useHybridAuth } from '@/src/hooks/useHybridAuth';
+import { useOfflineSync } from '@/src/hooks/useOfflineSync';
+import { SleepLogService } from '@/src/services/localTrackerService';
 
 type SleepEntry = {
   id: string;
@@ -25,16 +28,13 @@ type SleepEntry = {
   notes: string;
 };
 
-type SleepApiRecord = {
-  id: string;
-  user_id: string;
-  hours: number;
-  quality: 'poor' | 'okay' | 'good';
-  notes: string;
-  timestamp: number;
-};
-
-const API_BASE_URL = getApiBaseUrl();
+const mapSleepLogToEntry = (log: SleepLog): SleepEntry => ({
+  id: log.id,
+  date: new Date(log.timestamp).toLocaleDateString(),
+  hours: log.hours,
+  quality: log.quality as 'poor' | 'okay' | 'good',
+  notes: log.notes || '',
+});
 
 const QUALITY_OPTIONS = [
   { value: 'poor' as const, label: 'Poor', emoji: '😴', color: '#EF4444' },
@@ -210,7 +210,9 @@ const styles = StyleSheet.create({
 
 export default function SleepTrackerScreen() {
   const colorScheme = useColorScheme();
-  const { userId } = useAuthUser();
+  const { user, isOffline } = useHybridAuth();
+  const userId = user?.id;
+  const { syncStatus, triggerSync, pullFromCloud } = useOfflineSync();
   const isDark = colorScheme === 'dark';
   const textColor = isDark ? '#F5F5F5' : '#1A1A1A';
   const mutedText = isDark ? '#A0A5B1' : '#6B7280';
@@ -221,6 +223,7 @@ export default function SleepTrackerScreen() {
 
   const [sleepData, setSleepData] = useState<SleepEntry[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
   const [showModal, setShowModal] = useState(false);
@@ -231,29 +234,15 @@ export default function SleepTrackerScreen() {
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
 
-  const mapApiRecordToSleepEntry = (entry: SleepApiRecord): SleepEntry => ({
-    id: entry.id,
-    date: new Date(entry.timestamp).toLocaleDateString(),
-    hours: entry.hours,
-    quality: entry.quality,
-    notes: entry.notes,
-  });
-
   const loadSleepData = async () => {
     if (!userId) return;
     setIsLoading(true);
     try {
-      const response = await fetch(
-        `${API_BASE_URL}/sleep-logs?user_id=${encodeURIComponent(userId)}`
-      );
-      if (!response.ok) {
-        throw new Error('Failed to load sleep logs');
-      }
-
-      const payload: { data: SleepApiRecord[] } = await response.json();
-      setSleepData(payload.data.map(mapApiRecordToSleepEntry));
+      // Use local SQLite database (offline-first)
+      const logs = await SleepLogService.getAll(userId);
+      setSleepData(logs.map(mapSleepLogToEntry));
     } catch {
-      Alert.alert('Connection error', 'Could not load sleep logs from backend.');
+      Alert.alert('Error', 'Could not load sleep logs.');
     } finally {
       setIsLoading(false);
     }
@@ -280,49 +269,33 @@ export default function SleepTrackerScreen() {
     setIsSaving(true);
     try {
       if (editingId) {
-        const response = await fetch(`${API_BASE_URL}/sleep-logs/${editingId}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
+        // Update existing entry in local SQLite
+        await SleepLogService.update(editingId, {
+          hours,
+          quality: newQuality,
+          notes: newNotes,
+        });
+        setSleepData((prev) =>
+          prev.map((item) => (item.id === editingId ? {
+            ...item,
             hours,
             quality: newQuality,
             notes: newNotes,
-          }),
-        });
-
-        if (!response.ok) {
-          throw new Error('Failed to update sleep log');
-        }
-
-        const payload: { data: SleepApiRecord } = await response.json();
-        const updatedEntry = mapApiRecordToSleepEntry(payload.data);
-        setSleepData((prev) =>
-          prev.map((item) => (item.id === updatedEntry.id ? updatedEntry : item))
+          } : item))
         );
       } else {
-        const response = await fetch(`${API_BASE_URL}/sleep-logs`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            user_id: userId,
-            hours,
-            quality: newQuality,
-            notes: newNotes,
-          }),
+        // Create new entry in local SQLite
+        const newLog = await SleepLogService.create(userId, {
+          hours,
+          quality: newQuality,
+          notes: newNotes,
         });
-
-        if (!response.ok) {
-          throw new Error('Failed to create sleep log');
-        }
-
-        const payload: { data: SleepApiRecord } = await response.json();
-        const newEntry = mapApiRecordToSleepEntry(payload.data);
+        const newEntry = mapSleepLogToEntry(newLog);
         setSleepData((prev) => [newEntry, ...prev]);
       }
+
+      // Trigger sync if online
+      triggerSync();
 
       setNewHours('');
       setNewQuality('good');
@@ -330,7 +303,7 @@ export default function SleepTrackerScreen() {
       setEditingId(null);
       setShowModal(false);
     } catch {
-      Alert.alert('Save failed', 'Could not save sleep log to backend.');
+      Alert.alert('Save failed', 'Could not save sleep log.');
     } finally {
       setIsSaving(false);
     }
@@ -344,17 +317,12 @@ export default function SleepTrackerScreen() {
         style: 'destructive',
         onPress: async () => {
           try {
-            const response = await fetch(`${API_BASE_URL}/sleep-logs/${id}`, {
-              method: 'DELETE',
-            });
-
-            if (!response.ok) {
-              throw new Error('Failed to delete sleep log');
-            }
-
+            // Delete from local SQLite
+            await SleepLogService.delete(id);
             setSleepData((prev) => prev.filter((item) => item.id !== id));
+            triggerSync();
           } catch {
-            Alert.alert('Delete failed', 'Could not delete sleep log from backend.');
+            Alert.alert('Delete failed', 'Could not delete sleep log.');
           }
         },
       },
@@ -385,9 +353,38 @@ export default function SleepTrackerScreen() {
     return found?.emoji || '😴';
   };
 
+  const handleRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      await pullFromCloud();
+      await loadSleepData();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
   return (
     <View style={[styles.screen, { backgroundColor: bgColor }]}>
-      <ScrollView contentContainerStyle={styles.container} showsVerticalScrollIndicator={false}>
+      {/* Offline indicator */}
+      {isOffline && (
+        <View style={{ backgroundColor: '#F59E0B', paddingVertical: 6, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+          <Ionicons name="cloud-offline" size={16} color="#FFFFFF" />
+          <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>Offline Mode - Data saved locally</Text>
+        </View>
+      )}
+      <ScrollView
+        contentContainerStyle={styles.container}
+        showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={() => {
+              void handleRefresh();
+            }}
+            tintColor={accentColor}
+          />
+        }
+      >
         <Animated.View style={[styles.header, { opacity: fadeAnim }]}>
           <Text style={[styles.title, { color: textColor }]}>Sleep Tracker</Text>
           <Text style={[styles.subtitle, { color: mutedText }]}>Monitor your sleep quality</Text>

@@ -3,7 +3,7 @@ import { Image as ExpoImage } from 'expo-image';
 import * as ImageManipulator from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
 import { Camera, ImageIcon, Search, X } from 'lucide-react-native';
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
     ActivityIndicator,
     Alert,
@@ -11,6 +11,7 @@ import {
     FlatList,
     Modal,
     Pressable,
+    RefreshControl,
     ScrollView,
     StyleSheet,
     Text,
@@ -18,9 +19,10 @@ import {
     View,
 } from 'react-native';
 
-import { getApiBaseUrl } from '@/constants/api';
-import { useAuthUser } from '@/hooks/use-auth-user';
 import { useColorScheme } from '@/hooks/use-color-scheme';
+import { useHybridAuth } from '@/src/hooks/useHybridAuth';
+import { useOfflineSync } from '@/src/hooks/useOfflineSync';
+import { NotesService } from '@/src/services/localNotesService';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const IMAGE_SIZE = (SCREEN_WIDTH - 60) / 3;
@@ -33,6 +35,67 @@ type ImageData = {
   uri: string;
   size_bytes?: number;
 };
+
+function normalizeImages(raw: unknown): ImageData[] {
+  const toImageData = (value: unknown): ImageData | null => {
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return { uri: value };
+    }
+
+    if (
+      typeof value === 'object' &&
+      value !== null &&
+      'uri' in value &&
+      typeof (value as { uri?: unknown }).uri === 'string'
+    ) {
+      const image = value as { uri: string; size_bytes?: unknown };
+      return {
+        uri: image.uri,
+        size_bytes: typeof image.size_bytes === 'number' ? image.size_bytes : undefined,
+      };
+    }
+
+    return null;
+  };
+
+  const parseArray = (input: unknown): unknown[] => {
+    if (Array.isArray(input)) {
+      return input;
+    }
+
+    if (typeof input === 'string') {
+      try {
+        const parsed = JSON.parse(input);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+
+    return [];
+  };
+
+  return parseArray(raw).map(toImageData).filter((img): img is ImageData => !!img);
+}
+
+function normalizeTags(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.filter((tag): tag is string => typeof tag === 'string');
+  }
+
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((tag): tag is string => typeof tag === 'string')
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  return [];
+}
 
 type LogEntry = {
   id: string;
@@ -51,8 +114,6 @@ type FilterMode = 'all' | 'day' | 'week' | 'month' | 'year';
 
 const MOOD_EMOJIS = ['😊', '😢', '😡', '😴', '🤩', '😌', '🤔', '😰', '🥳', '😎'];
 const PRESET_TAGS = ['Work', 'Personal', 'Health', 'Finance', 'Goals', 'Travel'];
-
-const API_BASE_URL = getApiBaseUrl();
 
 const styles = StyleSheet.create({
   container: {
@@ -411,7 +472,9 @@ const styles = StyleSheet.create({
 
 function EnhancedDailyNotesScreen() {
   const colorScheme = useColorScheme();
-  const { userId } = useAuthUser();
+  const { user, isOffline } = useHybridAuth();
+  const userId = user?.id;
+  const { syncStatus, triggerSync, pullFromCloud } = useOfflineSync();
   const isDark = colorScheme === 'dark';
   const textColor = isDark ? '#F5F5F5' : '#1A1A1A';
   const bgColor = isDark ? '#0E0F12' : '#F6F7FB';
@@ -425,6 +488,7 @@ function EnhancedDailyNotesScreen() {
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [editingLog, setEditingLog] = useState<LogEntry | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
@@ -458,22 +522,18 @@ function EnhancedDailyNotesScreen() {
     if (!userId) return;
     setIsLoading(true);
     try {
-      // TODO: Update API endpoint to include image data
-      const response = await fetch(
-        `${API_BASE_URL}/daily-notes?user_id=${encodeURIComponent(userId)}`
-      );
-      if (!response.ok) throw new Error('Failed to load daily notes');
-
-      const payload: { data: any[] } = await response.json();
-      const mappedLogs: LogEntry[] = payload.data.map((note) => ({
+      const notesData = searchQuery.trim()
+        ? await NotesService.search(userId, searchQuery)
+        : await NotesService.getAll(userId);
+      const mappedLogs: LogEntry[] = notesData.map((note: any) => ({
         id: note.id,
         title: note.title,
         content: note.content,
         timestamp: note.timestamp,
         date: formatDate(note.timestamp),
-        images: note.images || [],
+        images: normalizeImages(note.images),
         mood_emoji: note.mood_emoji,
-        tags: note.tags || [],
+        tags: normalizeTags(note.tags),
         is_premium: note.is_premium || false,
       }));
       setLogs(mappedLogs);
@@ -485,7 +545,7 @@ function EnhancedDailyNotesScreen() {
       }, 0);
       setStorageUsedMB(Number((totalBytes / (1024 * 1024)).toFixed(2)));
     } catch (error) {
-      Alert.alert('Connection Error', 'Could not load logs from backend.');
+      Alert.alert('Error', 'Could not load logs.');
     } finally {
       setIsLoading(false);
     }
@@ -662,30 +722,22 @@ function EnhancedDailyNotesScreen() {
     setIsSaving(true);
     try {
       const logData = {
-        user_id: userId,
         title: title.trim(),
         content: content.trim(),
         mood_emoji: selectedMood || null,
         tags: selectedTags,
-        images: selectedImages,
+        images: selectedImages.map(img => img.uri), // Convert ImageData to string[]
         is_premium: selectedImages.length > 0,
         timestamp: Date.now(),
       };
 
-      const url = editingLog
-        ? `${API_BASE_URL}/daily-notes/${editingLog.id}`
-        : `${API_BASE_URL}/daily-notes`;
-      
-      const method = editingLog ? 'PUT' : 'POST';
+      if (editingLog) {
+        await NotesService.update(editingLog.id, logData);
+      } else {
+        await NotesService.create(userId, logData);
+      }
 
-      const response = await fetch(url, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(logData),
-      });
-
-      if (!response.ok) throw new Error('Failed to save log');
-
+      triggerSync();
       await loadLogs();
       setModalVisible(false);
       Alert.alert('Success', editingLog ? 'Log updated!' : 'Log created!');
@@ -704,10 +756,8 @@ function EnhancedDailyNotesScreen() {
         style: 'destructive',
         onPress: async () => {
           try {
-            const response = await fetch(`${API_BASE_URL}/daily-notes/${logId}`, {
-              method: 'DELETE',
-            });
-            if (!response.ok) throw new Error('Failed to delete');
+            await NotesService.delete(logId);
+            triggerSync();
             await loadLogs();
             Alert.alert('Success', 'Log deleted');
           } catch (error) {
@@ -716,6 +766,16 @@ function EnhancedDailyNotesScreen() {
         },
       },
     ]);
+  };
+
+  const handleRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      await pullFromCloud();
+      await loadLogs();
+    } finally {
+      setIsRefreshing(false);
+    }
   };
 
   const renderLogCard = ({ item }: { item: LogEntry }) => (
@@ -783,6 +843,10 @@ function EnhancedDailyNotesScreen() {
     <FlatList
       key="gallery-view"
       data={filteredLogs.filter((log) => log.images && log.images.length > 0)}
+      refreshing={isRefreshing}
+      onRefresh={() => {
+        void handleRefresh();
+      }}
       numColumns={3}
       contentContainerStyle={styles.galleryGrid}
       keyExtractor={(item) => item.id}
@@ -811,6 +875,12 @@ function EnhancedDailyNotesScreen() {
 
   return (
     <View style={[styles.container, { backgroundColor: bgColor }]}>
+      {isOffline && (
+        <View style={{ backgroundColor: '#F59E0B', paddingVertical: 6, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+          <Ionicons name="cloud-offline" size={16} color="#FFFFFF" />
+          <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>Local Session Mode - Internet is on, but cloud auth is pending</Text>
+        </View>
+      )}
       {/* Header */}
       <View style={[styles.header, { borderColor }]}>
         <View style={styles.headerLeft}>
@@ -916,6 +986,15 @@ function EnhancedDailyNotesScreen() {
         <FlatList
           key="list-view"
           data={filteredLogs}
+          refreshControl={
+            <RefreshControl
+              refreshing={isRefreshing}
+              onRefresh={() => {
+                void handleRefresh();
+              }}
+              tintColor={accentColor}
+            />
+          }
           renderItem={renderLogCard}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.listContainer}

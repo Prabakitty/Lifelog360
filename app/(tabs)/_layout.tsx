@@ -1,5 +1,6 @@
 import { PremiumTabBar } from '@/components/premium-tab-bar';
-import { getAuthSession, subscribeAuthSession } from '@/lib/backend-auth';
+import { useOfflineSync } from '@/src/hooks/useOfflineSync';
+import { getHybridSession, onHybridAuthStateChange } from '@/src/services/hybridAuthService';
 import { Ionicons } from '@expo/vector-icons';
 import { router, Tabs } from 'expo-router';
 import React from 'react';
@@ -7,20 +8,32 @@ import { ActivityIndicator, View } from 'react-native';
 
 export default function TabLayout() {
   const [isCheckingAuth, setIsCheckingAuth] = React.useState(true);
+  const { isInitialized, networkStatus, triggerSync } = useOfflineSync();
+
+  React.useEffect(() => {
+    if (!isInitialized) {
+      return;
+    }
+
+    const online = networkStatus.isConnected && networkStatus.isInternetReachable !== false;
+    if (online) {
+      void triggerSync();
+    }
+  }, [isInitialized, networkStatus.isConnected, networkStatus.isInternetReachable, triggerSync]);
 
   React.useEffect(() => {
     let mounted = true;
 
     const ensureAuth = async () => {
       try {
-        const session = await getAuthSession();
+        const session = await getHybridSession();
 
         if (!mounted) {
           return;
         }
 
         if (!session?.user?.id) {
-          router.replace('/AuthScreen');
+          router.replace('/HybridAuthScreen');
           return;
         }
 
@@ -31,15 +44,15 @@ export default function TabLayout() {
         }
 
         setIsCheckingAuth(false);
-        router.replace('/AuthScreen');
+        router.replace('/HybridAuthScreen');
       }
     };
 
     ensureAuth();
 
-    const unsubscribe = subscribeAuthSession((session) => {
+    const unsubscribe = onHybridAuthStateChange((session) => {
       if (!session?.user?.id) {
-        router.replace('/AuthScreen');
+        router.replace('/HybridAuthScreen');
       }
     });
 

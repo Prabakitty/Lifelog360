@@ -39,6 +39,7 @@
     },
     "plugins": [
       "expo-router",
+      "expo-sqlite",
       [
         "expo-splash-screen",
         {
@@ -58,7 +59,8 @@
           "cameraPermission": "Allow LifeLog 360 to access your camera to capture photos for your daily logs.",
           "microphonePermission": false
         }
-      ]
+      ],
+      "@react-native-community/datetimepicker"
     ],
     "experiments": {
       "typedRoutes": true,

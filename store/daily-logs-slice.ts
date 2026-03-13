@@ -1,6 +1,7 @@
 import { createAsyncThunk, createSlice, PayloadAction } from '@reduxjs/toolkit';
 
 import { getApiBaseUrl } from '@/constants/api';
+import { getAuthorizationHeader } from '@/lib/backend-auth';
 
 export type LogImage = {
   uri: string;
@@ -67,10 +68,20 @@ function sortLogs(logs: DailyLog[]): DailyLog[] {
 
 export const fetchDailyLogs = createAsyncThunk<DailyLog[], string>(
   'dailyLogs/fetch',
-  async (userId, { rejectWithValue }) => {
+  async (_userId, { rejectWithValue }) => {
     try {
+      const authHeader = await getAuthorizationHeader();
+      if (!authHeader) {
+        throw new Error('No auth token found. Please login again.');
+      }
+
       const response = await fetch(
-        `${API_BASE_URL}/daily-notes?user_id=${encodeURIComponent(userId)}`,
+        `${API_BASE_URL}/daily-notes`,
+        {
+          headers: {
+            Authorization: authHeader,
+          },
+        },
       );
       if (!response.ok) {
         throw new Error(`Failed to load daily notes (${response.status})`);
@@ -100,9 +111,17 @@ export const createDailyLog = createAsyncThunk<DailyLog, DailyLogInput>(
   'dailyLogs/create',
   async (input, { rejectWithValue }) => {
     try {
+      const authHeader = await getAuthorizationHeader();
+      if (!authHeader) {
+        throw new Error('No auth token found. Please login again.');
+      }
+
       const response = await fetch(`${API_BASE_URL}/daily-notes`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: authHeader,
+        },
         body: JSON.stringify(input),
       });
 
@@ -125,9 +144,17 @@ export const updateDailyLog = createAsyncThunk<
   { id: string; input: DailyLogInput }
 >('dailyLogs/update', async ({ id, input }, { rejectWithValue }) => {
   try {
+    const authHeader = await getAuthorizationHeader();
+    if (!authHeader) {
+      throw new Error('No auth token found. Please login again.');
+    }
+
     const response = await fetch(`${API_BASE_URL}/daily-notes/${id}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: authHeader,
+      },
       body: JSON.stringify(input),
     });
 
@@ -148,8 +175,16 @@ export const deleteDailyLog = createAsyncThunk<string, string>(
   'dailyLogs/delete',
   async (id, { rejectWithValue }) => {
     try {
+      const authHeader = await getAuthorizationHeader();
+      if (!authHeader) {
+        throw new Error('No auth token found. Please login again.');
+      }
+
       const response = await fetch(`${API_BASE_URL}/daily-notes/${id}`, {
         method: 'DELETE',
+        headers: {
+          Authorization: authHeader,
+        },
       });
 
       if (!response.ok) {

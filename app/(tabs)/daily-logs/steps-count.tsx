@@ -1,12 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useEffect, useRef, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { getApiBaseUrl } from '@/constants/api';
-import { useAuthUser } from '@/hooks/use-auth-user';
 import { useColorScheme } from '@/hooks/use-color-scheme';
+import { useHybridAuth } from '@/src/hooks/useHybridAuth';
+import { useOfflineSync } from '@/src/hooks/useOfflineSync';
+import { StepsLogService } from '@/src/services/localTrackerService';
 
-const API_BASE_URL = getApiBaseUrl();
 const DEFAULT_GOAL = 10000;
 
 type StepsTodayResponse = {
@@ -110,7 +110,9 @@ const styles = StyleSheet.create({
 
 export default function StepsCountScreen() {
   const colorScheme = useColorScheme();
-  const { userId } = useAuthUser();
+  const { user, isOffline } = useHybridAuth();
+  const userId = user?.id;
+  const { syncStatus, triggerSync, pullFromCloud } = useOfflineSync();
   const isDark = colorScheme === 'dark';
   const textColor = isDark ? '#F5F5F5' : '#1A1A1A';
   const bgColor = isDark ? '#0E0F12' : '#F6F7FB';
@@ -126,6 +128,7 @@ export default function StepsCountScreen() {
   const [statusText, setStatusText] = useState('Connecting to sensor and cloud...');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [todayKey, setTodayKey] = useState(getTodayKey());
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
   const previousSensorReadingRef = useRef(0);
   const todayStepsRef = useRef(0);
@@ -155,33 +158,26 @@ export default function StepsCountScreen() {
     updateDerivedStats(safeTotal);
   };
 
-  const fetchTodayFromBackend = async (dateKey: string) => {
+  const fetchTodayFromLocal = async (dateKey: string) => {
     if (!userId) return;
     try {
-      const response = await fetch(
-        `${API_BASE_URL}/steps-logs/today?user_id=${encodeURIComponent(userId)}&log_date=${encodeURIComponent(dateKey)}`
-      );
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
+      const record = await StepsLogService.getByDate(userId, dateKey);
+      const localTotal = Number(record?.total_steps ?? 0);
+      const localSession = Number(record?.session_steps ?? 0);
+      const localGoal = Number(record?.goal_steps ?? DEFAULT_GOAL);
 
-      const json = (await response.json()) as StepsTodayResponse;
-      const backendTotal = Number(json?.data?.total_steps ?? 0);
-      const backendSession = Number(json?.data?.session_steps ?? 0);
-      const backendGoal = Number(json?.data?.goal_steps ?? DEFAULT_GOAL);
-
-      applyTotals(backendTotal, backendSession, backendGoal);
-      lastSyncedStepsRef.current = backendTotal;
-      lastSyncedSessionRef.current = backendSession;
-      setLastSyncedAt(json?.data?.updated_at ?? new Date().toISOString());
-      setStatusText('Live steps with cloud sync enabled');
+      applyTotals(localTotal, localSession, localGoal);
+      lastSyncedStepsRef.current = localTotal;
+      lastSyncedSessionRef.current = localSession;
+      setLastSyncedAt(record?.updated_at ?? new Date().toISOString());
+      setStatusText(isOffline ? 'Live steps (offline mode)' : 'Live steps with sync enabled');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setStatusText(`Sensor live. Cloud read failed: ${message}`);
+      setStatusText(`Sensor live. Local read failed: ${message}`);
     }
   };
 
-  const syncToBackend = async (dateKey: string, total: number, session: number) => {
+  const syncToLocal = async (dateKey: string, total: number, session: number) => {
     if (!userId) return;
     if (isSyncingRef.current) {
       return;
@@ -193,37 +189,25 @@ export default function StepsCountScreen() {
 
     isSyncingRef.current = true;
     try {
-      const response = await fetch(`${API_BASE_URL}/steps-logs/sync`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          user_id: userId,
-          log_date: dateKey,
-          total_steps: total,
-          session_steps: session,
-          goal_steps: goalStepsRef.current,
-          source: 'mobile_sensor',
-        }),
+      const record = await StepsLogService.upsertToday(userId, {
+        log_date: dateKey,
+        total_steps: total,
+        session_steps: session,
+        goal_steps: goalStepsRef.current,
+        source: 'mobile_sensor',
       });
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-
-      const json = (await response.json()) as StepsTodayResponse;
-      const syncedTotal = Number(json?.data?.total_steps ?? total);
-      const syncedSession = Number(json?.data?.session_steps ?? session);
-      const syncedGoal = Number(json?.data?.goal_steps ?? goalStepsRef.current);
+      const syncedTotal = Number(record?.total_steps ?? total);
+      const syncedSession = Number(record?.session_steps ?? session);
+      const syncedGoal = Number(record?.goal_steps ?? goalStepsRef.current);
 
       applyTotals(syncedTotal, syncedSession, syncedGoal);
       lastSyncedStepsRef.current = syncedTotal;
       lastSyncedSessionRef.current = syncedSession;
-      setLastSyncedAt(json?.data?.updated_at ?? new Date().toISOString());
+      setLastSyncedAt(record?.updated_at ?? new Date().toISOString());
+      triggerSync();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setStatusText(`Sensor live. Cloud sync failed: ${message}`);
+      setStatusText(`Sensor live. Local save failed: ${message}`);
     } finally {
       isSyncingRef.current = false;
     }
@@ -268,7 +252,7 @@ export default function StepsCountScreen() {
         console.log('Starting live step counter...');
         previousSensorReadingRef.current = 0;
 
-        await fetchTodayFromBackend(todayKey);
+        await fetchTodayFromLocal(todayKey);
 
         subscription = pedometer.watchStepCount((result) => {
           if (!mounted) {
@@ -311,7 +295,7 @@ export default function StepsCountScreen() {
 
   useEffect(() => {
     const syncTimer = setTimeout(() => {
-      void syncToBackend(todayKey, todayStepsRef.current, sessionStepsRef.current);
+      void syncToLocal(todayKey, todayStepsRef.current, sessionStepsRef.current);
     }, 1200);
 
     return () => clearTimeout(syncTimer);
@@ -319,7 +303,7 @@ export default function StepsCountScreen() {
 
   useEffect(() => {
     const pollTimer = setInterval(() => {
-      void fetchTodayFromBackend(todayKey);
+      void fetchTodayFromLocal(todayKey);
     }, 15000);
 
     return () => clearInterval(pollTimer);
@@ -342,8 +326,36 @@ export default function StepsCountScreen() {
 
   const progressPct = Math.min(100, Math.round((todaySteps / goalSteps) * 100));
 
+  const handleRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      await pullFromCloud();
+      await fetchTodayFromLocal(todayKey);
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
   return (
-    <View style={[styles.container, { backgroundColor: bgColor }]}>
+    <ScrollView
+      style={[styles.container, { backgroundColor: bgColor }]}
+      contentContainerStyle={{ paddingBottom: 24 }}
+      refreshControl={
+        <RefreshControl
+          refreshing={isRefreshing}
+          onRefresh={() => {
+            void handleRefresh();
+          }}
+          tintColor={accentColor}
+        />
+      }
+    >
+      {isOffline && (
+        <View style={{ backgroundColor: '#F59E0B', paddingVertical: 6, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+          <Ionicons name="cloud-offline" size={16} color="#FFFFFF" />
+          <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>Offline Mode - Data saved locally</Text>
+        </View>
+      )}
       <View style={[styles.headerCard, { backgroundColor: cardColor, borderColor }]}>
         <Text style={[styles.title, { color: textColor }]}>Steps Count</Text>
         <Text style={[styles.subtitle, { color: textColor }]}>{statusText}</Text>
@@ -384,9 +396,9 @@ export default function StepsCountScreen() {
       <View style={[styles.infoCard, { backgroundColor: cardColor, borderColor }]}>
         <Text style={[styles.infoTitle, { color: textColor }]}>Steps Sensor</Text>
         <Text style={[styles.infoText, { color: textColor }]}>
-          Live sensor needs a native/dev build. Steps are auto-synced to backend for daily persistence and cross-device restore.
+          Live sensor needs a native/dev build. Steps are saved locally and synced when online.
         </Text>
       </View>
-    </View>
+    </ScrollView>
   );
 }

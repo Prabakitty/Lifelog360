@@ -6,6 +6,7 @@ import {
     FlatList,
     Modal,
     Pressable,
+    RefreshControl,
     ScrollView,
     StyleSheet,
     Text,
@@ -13,9 +14,11 @@ import {
     View,
 } from 'react-native';
 
-import { getApiBaseUrl } from '@/constants/api';
-import { useAuthUser } from '@/hooks/use-auth-user';
 import { useColorScheme } from '@/hooks/use-color-scheme';
+import type { WaterLog } from '@/src/database/types';
+import { useHybridAuth } from '@/src/hooks/useHybridAuth';
+import { useOfflineSync } from '@/src/hooks/useOfflineSync';
+import { WaterLogService } from '@/src/services/localTrackerService';
 
 type WaterEntry = {
   id: string;
@@ -24,15 +27,15 @@ type WaterEntry = {
   type: 'water' | 'tea' | 'juice' | 'coffee';
 };
 
-type WaterApiRecord = {
-  id: string;
-  user_id: string;
-  amount: number;
-  drink_type: 'water' | 'tea' | 'juice' | 'coffee';
-  timestamp: number;
-};
-
-const API_BASE_URL = getApiBaseUrl();
+const mapWaterLogToEntry = (log: WaterLog): WaterEntry => ({
+  id: log.id,
+  time: new Date(log.timestamp).toLocaleTimeString('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+  }),
+  amount: log.amount,
+  type: log.drink_type as 'water' | 'tea' | 'juice' | 'coffee',
+});
 
 const WATER_TYPES: Array<{
   value: 'water' | 'tea' | 'juice' | 'coffee';
@@ -270,7 +273,9 @@ const styles = StyleSheet.create({
 
 export default function WaterIntakeScreen() {
   const colorScheme = useColorScheme();
-  const { userId } = useAuthUser();
+  const { user, isOffline } = useHybridAuth();
+  const userId = user?.id;
+  const { syncStatus, triggerSync, pullFromCloud } = useOfflineSync();
   const isDark = colorScheme === 'dark';
   const textColor = isDark ? '#F5F5F5' : '#1A1A1A';
   const mutedText = isDark ? '#A0A5B1' : '#6B7280';
@@ -281,6 +286,7 @@ export default function WaterIntakeScreen() {
 
   const [waterData, setWaterData] = useState<WaterEntry[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
   const [showModal, setShowModal] = useState(false);
@@ -290,36 +296,15 @@ export default function WaterIntakeScreen() {
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
 
-  const mapApiRecordToWaterEntry = (entry: WaterApiRecord): WaterEntry => ({
-    id: entry.id,
-    time: new Date(entry.timestamp).toLocaleTimeString('en-US', {
-      hour: '2-digit',
-      minute: '2-digit',
-    }),
-    amount: entry.amount,
-    type: entry.drink_type,
-  });
-
   const loadWaterData = async () => {
     if (!userId) return;
     setIsLoading(true);
     try {
-      const response = await fetch(
-        `${API_BASE_URL}/water-logs?user_id=${encodeURIComponent(userId)}`
-      );
-      if (!response.ok) {
-        const errorBody = await response.text();
-        throw new Error(`Failed to load water logs (HTTP ${response.status}): ${errorBody}`);
-      }
-
-      const payload: { data: WaterApiRecord[] } = await response.json();
-      setWaterData(payload.data.map(mapApiRecordToWaterEntry));
+      // Use local SQLite database (offline-first)
+      const logs = await WaterLogService.getAll(userId);
+      setWaterData(logs.map(mapWaterLogToEntry));
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unknown error';
-      Alert.alert(
-        'Connection error',
-        `Could not load water logs from backend.\n\nAPI: ${API_BASE_URL}\n${message}`
-      );
+      Alert.alert('Error', 'Could not load water logs.');
     } finally {
       setIsLoading(false);
     }
@@ -346,54 +331,37 @@ export default function WaterIntakeScreen() {
     setIsSaving(true);
     try {
       if (editingId) {
-        const response = await fetch(`${API_BASE_URL}/water-logs/${editingId}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            amount,
-            drink_type: newType,
-          }),
+        // Update existing entry in local SQLite
+        await WaterLogService.update(editingId, {
+          amount,
+          drink_type: newType,
         });
-
-        if (!response.ok) {
-          throw new Error('Failed to update water log');
-        }
-
-        const payload: { data: WaterApiRecord } = await response.json();
-        const updatedEntry = mapApiRecordToWaterEntry(payload.data);
         setWaterData((prev) =>
-          prev.map((item) => (item.id === updatedEntry.id ? updatedEntry : item))
+          prev.map((item) => (item.id === editingId ? {
+            ...item,
+            amount,
+            type: newType,
+          } : item))
         );
       } else {
-        const response = await fetch(`${API_BASE_URL}/water-logs`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            user_id: userId,
-            amount,
-            drink_type: newType,
-          }),
+        // Create new entry in local SQLite
+        const newLog = await WaterLogService.create(userId, {
+          amount,
+          drink_type: newType,
         });
-
-        if (!response.ok) {
-          throw new Error('Failed to create water log');
-        }
-
-        const payload: { data: WaterApiRecord } = await response.json();
-        const newEntry = mapApiRecordToWaterEntry(payload.data);
+        const newEntry = mapWaterLogToEntry(newLog);
         setWaterData((prev) => [newEntry, ...prev]);
       }
+
+      // Trigger sync if online
+      triggerSync();
 
       setNewAmount('');
       setNewType('water');
       setEditingId(null);
       setShowModal(false);
     } catch {
-      Alert.alert('Save failed', 'Could not save water log to backend.');
+      Alert.alert('Save failed', 'Could not save water log.');
     } finally {
       setIsSaving(false);
     }
@@ -407,17 +375,12 @@ export default function WaterIntakeScreen() {
         style: 'destructive',
         onPress: async () => {
           try {
-            const response = await fetch(`${API_BASE_URL}/water-logs/${id}`, {
-              method: 'DELETE',
-            });
-
-            if (!response.ok) {
-              throw new Error('Failed to delete water log');
-            }
-
+            // Delete from local SQLite
+            await WaterLogService.delete(id);
             setWaterData((prev) => prev.filter((item) => item.id !== id));
+            triggerSync();
           } catch {
-            Alert.alert('Delete failed', 'Could not delete water log from backend.');
+            Alert.alert('Delete failed', 'Could not delete water log.');
           }
         },
       },
@@ -434,27 +397,16 @@ export default function WaterIntakeScreen() {
   const quickAdd = async (ml: number) => {
     if (!userId) return;
     try {
-      const response = await fetch(`${API_BASE_URL}/water-logs`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          user_id: userId,
-          amount: ml,
-          drink_type: 'water',
-        }),
+      // Create entry in local SQLite
+      const newLog = await WaterLogService.create(userId, {
+        amount: ml,
+        drink_type: 'water',
       });
-
-      if (!response.ok) {
-        throw new Error('Failed to quick add water');
-      }
-
-      const payload: { data: WaterApiRecord } = await response.json();
-      const newEntry = mapApiRecordToWaterEntry(payload.data);
+      const newEntry = mapWaterLogToEntry(newLog);
       setWaterData((prev) => [newEntry, ...prev]);
+      triggerSync();
     } catch {
-      Alert.alert('Quick add failed', 'Could not add water entry to backend.');
+      Alert.alert('Quick add failed', 'Could not add water entry.');
     }
   };
 
@@ -473,9 +425,38 @@ export default function WaterIntakeScreen() {
     return found?.icon || 'water-outline';
   };
 
+  const handleRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      await pullFromCloud();
+      await loadWaterData();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
   return (
     <View style={[styles.screen, { backgroundColor: bgColor }]}>
-      <ScrollView contentContainerStyle={styles.container} showsVerticalScrollIndicator={false}>
+      {/* Offline indicator */}
+      {isOffline && (
+        <View style={{ backgroundColor: '#F59E0B', paddingVertical: 6, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+          <Ionicons name="cloud-offline" size={16} color="#FFFFFF" />
+          <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>Offline Mode - Data saved locally</Text>
+        </View>
+      )}
+      <ScrollView
+        contentContainerStyle={styles.container}
+        showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={() => {
+              void handleRefresh();
+            }}
+            tintColor={accentColor}
+          />
+        }
+      >
         <Animated.View style={[styles.header, { opacity: fadeAnim }]}>
           <Text style={[styles.title, { color: textColor }]}>Water Intake</Text>
           <Text style={[styles.subtitle, { color: mutedText }]}>Stay hydrated daily</Text>
@@ -483,7 +464,7 @@ export default function WaterIntakeScreen() {
 
         <View style={[styles.progressSection, { backgroundColor: cardColor, borderColor }]}>
           <Text style={[styles.progressLabel, { color: textColor }]}>
-            Today's Goal: {goalLiters}L ({goalMl}ml)
+            Today&apos;s Goal: {goalLiters}L ({goalMl}ml)
           </Text>
           <View style={[styles.progressBar, { borderColor }]}>
             <View
@@ -560,7 +541,7 @@ export default function WaterIntakeScreen() {
         </Pressable>
 
         {waterData.length > 0 && (
-          <Text style={[styles.listTitle, { color: textColor }]}>Today's Log</Text>
+          <Text style={[styles.listTitle, { color: textColor }]}>Today&apos;s Log</Text>
         )}
         <FlatList
           data={waterData}

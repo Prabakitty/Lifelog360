@@ -57,6 +57,8 @@ function RootLayoutContent() {
         <SafeAreaView style={{ flex: 1, backgroundColor: topInsetColor }} edges={['top']}>
           <Stack>
             <Stack.Screen name="index" options={{ headerShown: false }} />
+            <Stack.Screen name="HybridAuthScreen" options={{ headerShown: false, gestureEnabled: false }} />
+            <Stack.Screen name="HybridSignupScreen" options={{ headerShown: false, gestureEnabled: false }} />
             <Stack.Screen name="AuthScreen" options={{ headerShown: false, gestureEnabled: false }} />
             <Stack.Screen name="signup" options={{ headerShown: false, gestureEnabled: false }} />
             <Stack.Screen name="(tabs)" options={{ headerShown: false }} />

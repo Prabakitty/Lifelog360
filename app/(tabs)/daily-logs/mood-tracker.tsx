@@ -1,9 +1,12 @@
+import { Ionicons } from '@expo/vector-icons';
 import React, { useEffect, useState } from 'react';
-import { Alert, FlatList, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Alert, FlatList, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import { getApiBaseUrl } from '@/constants/api';
-import { useAuthUser } from '@/hooks/use-auth-user';
 import { useColorScheme } from '@/hooks/use-color-scheme';
+import type { LocalMoodLog } from '@/src/database/types';
+import { useHybridAuth } from '@/src/hooks/useHybridAuth';
+import { useOfflineSync } from '@/src/hooks/useOfflineSync';
+import { createMoodLog, getMoodLogs } from '@/src/services/localTrackerService';
 
 type MoodEntry = {
   id: string;
@@ -13,17 +16,6 @@ type MoodEntry = {
   date: string;
   timestamp: number;
 };
-
-type MoodApiRecord = {
-  id: string;
-  user_id: string;
-  mood: string;
-  emoji: string;
-  note: string;
-  timestamp: number;
-};
-
-const API_BASE_URL = getApiBaseUrl();
 
 const MOODS = [
   { emoji: '😊', label: 'Happy', color: '#10B981' },
@@ -144,7 +136,9 @@ const styles = StyleSheet.create({
 
 export default function MoodTrackerScreen() {
   const colorScheme = useColorScheme();
-  const { userId } = useAuthUser();
+  const { user, isOffline } = useHybridAuth();
+  const userId = user?.id;
+  const { triggerSync, pullFromCloud } = useOfflineSync();
   const isDark = colorScheme === 'dark';
   const textColor = isDark ? '#F5F5F5' : '#1A1A1A';
   const bgColor = isDark ? '#0E0F12' : '#F6F7FB';
@@ -156,6 +150,7 @@ export default function MoodTrackerScreen() {
   const [moodHistory, setMoodHistory] = useState<MoodEntry[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
   const formatDate = (timestamp: number) => {
     const date = new Date(timestamp);
@@ -167,7 +162,7 @@ export default function MoodTrackerScreen() {
     });
   };
 
-  const mapApiRecordToMoodEntry = (record: MoodApiRecord): MoodEntry => ({
+  const mapLocalLogToMoodEntry = (record: LocalMoodLog): MoodEntry => ({
     id: record.id,
     mood: record.mood,
     emoji: record.emoji,
@@ -180,18 +175,10 @@ export default function MoodTrackerScreen() {
     if (!userId) return;
     setIsLoading(true);
     try {
-      const response = await fetch(
-        `${API_BASE_URL}/mood-logs?user_id=${encodeURIComponent(userId)}`
-      );
-
-      if (!response.ok) {
-        throw new Error('Failed to load mood logs');
-      }
-
-      const payload: { data: MoodApiRecord[] } = await response.json();
-      setMoodHistory(payload.data.map(mapApiRecordToMoodEntry));
+      const logs = await getMoodLogs(userId);
+      setMoodHistory(logs.map(mapLocalLogToMoodEntry));
     } catch {
-      Alert.alert('Connection error', 'Could not load mood logs from backend.');
+      Alert.alert('Error', 'Could not load mood logs.');
     } finally {
       setIsLoading(false);
     }
@@ -201,37 +188,35 @@ export default function MoodTrackerScreen() {
     void loadMoodHistory();
   }, [userId]);
 
+  const handleRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      await pullFromCloud();
+      await loadMoodHistory();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
   const saveMood = async () => {
     if (!userId || !selectedMood) return;
 
     setIsSaving(true);
     try {
-      const response = await fetch(`${API_BASE_URL}/mood-logs`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          user_id: userId,
-          mood: selectedMood.label,
-          emoji: selectedMood.emoji,
-          note: note.trim(),
-        }),
+      const newLog = await createMoodLog({
+        user_id: userId,
+        mood: selectedMood.label,
+        emoji: selectedMood.emoji,
+        note: note.trim(),
       });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Failed to save mood (${response.status}): ${errorText}`);
-      }
-
-      const payload: { data: MoodApiRecord } = await response.json();
-      const newEntry = mapApiRecordToMoodEntry(payload.data);
+      const newEntry = mapLocalLogToMoodEntry(newLog);
       setMoodHistory((prev) => [newEntry, ...prev]);
       setSelectedMood(null);
       setNote('');
+      triggerSync();
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';
-      Alert.alert('Save failed', `Could not save mood to backend.\n${message}`);
+      Alert.alert('Save failed', `Could not save mood.\n${message}`);
     } finally {
       setIsSaving(false);
     }
@@ -252,6 +237,12 @@ export default function MoodTrackerScreen() {
 
   return (
     <View style={[styles.container, { backgroundColor: bgColor }]}>
+      {isOffline && (
+        <View style={{ backgroundColor: '#F59E0B', paddingVertical: 6, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+          <Ionicons name="cloud-offline" size={16} color="#FFFFFF" />
+          <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>Offline Mode - Data saved locally</Text>
+        </View>
+      )}
       <View style={[styles.header, { borderBottomColor: borderColor }]}>
         <Text style={[styles.headerTitle, { color: textColor }]}>How are you feeling?</Text>
       </View>
@@ -319,6 +310,15 @@ export default function MoodTrackerScreen() {
         ) : (
           <FlatList
             data={moodHistory}
+            refreshControl={
+              <RefreshControl
+                refreshing={isRefreshing}
+                onRefresh={() => {
+                  void handleRefresh();
+                }}
+                tintColor={isDark ? '#FFFFFF' : '#1A1A1A'}
+              />
+            }
             renderItem={renderHistoryCard}
             keyExtractor={(item) => item.id}
           />

@@ -16,6 +16,7 @@ import {
     Animated,
     Easing,
     Pressable,
+    RefreshControl,
     ScrollView,
     StyleSheet,
     Text,
@@ -25,6 +26,8 @@ import Svg, { Circle } from 'react-native-svg';
 
 import { getApiBaseUrl } from '@/constants/api';
 import { useAuthUser } from '@/hooks/use-auth-user';
+import { getAuthorizationHeader } from '@/lib/backend-auth';
+import { useOfflineSync } from '@/src/hooks/useOfflineSync';
 
 type ModuleCardData = {
   title: string;
@@ -202,7 +205,17 @@ async function fetchJson<T>(url: string): Promise<T | null> {
   const timer = setTimeout(() => controller.abort(), 8000);
 
   try {
-    const response = await fetch(url, { signal: controller.signal });
+    const authHeader = await getAuthorizationHeader();
+    if (!authHeader) {
+      return null;
+    }
+
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        Authorization: authHeader,
+      },
+    });
     if (!response.ok) {
       return null;
     }
@@ -279,8 +292,10 @@ const ModuleCard = memo(function ModuleCard({ item, index }: ModuleCardProps) {
 export default function DailyLogsHubScreen() {
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const { displayName, userId } = useAuthUser();
+  const { triggerSync, pullFromCloud } = useOfflineSync();
   const [modules, setModules] = React.useState<ModuleCardData[]>(EMPTY_MODULES);
   const [quickStats, setQuickStats] = React.useState(EMPTY_STATS);
+  const [isRefreshing, setIsRefreshing] = React.useState(false);
 
   // Calculate average progress
   const averageProgress = useMemo(() => {
@@ -300,23 +315,13 @@ export default function DailyLogsHubScreen() {
     const [stepsPayload, waterPayload, sleepPayload, moodPayload, notesPayload, financePayload] =
       await Promise.all([
         fetchJson<StepsTodayResponse>(
-          `${API_BASE_URL}/steps-logs/today?user_id=${encodeURIComponent(userId)}&log_date=${encodeURIComponent(dateKey)}`
+          `${API_BASE_URL}/steps-logs/today?log_date=${encodeURIComponent(dateKey)}`
         ),
-        fetchJson<{ data: WaterLogRecord[] }>(
-          `${API_BASE_URL}/water-logs?user_id=${encodeURIComponent(userId)}`
-        ),
-        fetchJson<{ data: SleepLogRecord[] }>(
-          `${API_BASE_URL}/sleep-logs?user_id=${encodeURIComponent(userId)}`
-        ),
-        fetchJson<{ data: MoodLogRecord[] }>(
-          `${API_BASE_URL}/mood-logs?user_id=${encodeURIComponent(userId)}`
-        ),
-        fetchJson<{ data: DailyNoteRecord[] }>(
-          `${API_BASE_URL}/daily-notes?user_id=${encodeURIComponent(userId)}`
-        ),
-        fetchJson<{ data: FinancialRecord[] }>(
-          `${API_BASE_URL}/financial-logs?user_id=${encodeURIComponent(userId)}`
-        ),
+        fetchJson<{ data: WaterLogRecord[] }>(`${API_BASE_URL}/water-logs`),
+        fetchJson<{ data: SleepLogRecord[] }>(`${API_BASE_URL}/sleep-logs`),
+        fetchJson<{ data: MoodLogRecord[] }>(`${API_BASE_URL}/mood-logs`),
+        fetchJson<{ data: DailyNoteRecord[] }>(`${API_BASE_URL}/daily-notes`),
+        fetchJson<{ data: FinancialRecord[] }>(`${API_BASE_URL}/financial-logs`),
       ]);
 
     const nextModules = createDefaultModules();
@@ -425,9 +430,32 @@ export default function DailyLogsHubScreen() {
   const circumference = radius * 2 * Math.PI;
   const progressOffset = circumference - (averageProgress / 100) * circumference;
 
+  const handleRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    try {
+      await triggerSync();
+      await pullFromCloud();
+      await loadDashboardData();
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [loadDashboardData, pullFromCloud, triggerSync]);
+
   return (
     <View style={styles.screen}>
-      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+      <ScrollView
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={() => {
+              void handleRefresh();
+            }}
+            tintColor="#4A90FF"
+          />
+        }
+      >
         <Animated.View style={[styles.container, { opacity: fadeAnim }]}>
           {/* Header */}
           <View style={styles.header}>
